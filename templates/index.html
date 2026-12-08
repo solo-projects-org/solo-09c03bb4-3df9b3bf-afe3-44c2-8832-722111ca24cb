@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>站点</h1>
+<p class="lead">各站表头不同，站内以固定表头入库。所有行入库时按当站生效键整批判定：
+有缺键值或撞键即整批待核；放行时才进入供数范围。</p>
+
+<section class="grid">
+{% for station in stations %}
+  <article class="card">
+    <h2><a href="{{ url_for('station', station_id=station.id) }}">{{ station.name }}</a></h2>
+    <p class="muted">表头：{{ station.headers|join('、') }}</p>
+    <p>在库 {{ station.released }} 行 · 待核 {{ station.pending }} 行</p>
+    <p>生效键：{% if station.active %}<code>{{ station.active.columns|join(' + ') }}</code>{% else %}<em>未定</em>{% endif %}</p>
+    <p><a class="button" href="{{ url_for('key_lab', station_id=station.id) }}">定键工作台</a>
+       <a class="button ghost" href="{{ url_for('query', station_id=station.id) }}">按键查询</a></p>
+  </article>
+{% else %}
+  <p>还没有站点。</p>
+{% endfor %}
+</section>
+
+<h2>新建站点</h2>
+<form class="card form" method="post" action="{{ url_for('create_station') }}">
+  <label>站名 <input name="name" required placeholder="例：某高速第 3 标段"></label>
+  <label>表头（逗号分隔，需与 CSV 首行完全一致）
+    <input name="headers" required placeholder="路线名称,起点桩号,终点桩号,验收日期,施工单位,检查人,备注"></label>
+  <button type="submit">创建</button>
+</form>
+
+<h2>样例</h2>
+<p class="muted">一次看懂全部流程：<a href="{{ url_for('guide') }}">样例导览</a></p>
+<ul class="samples">
+  <li><a href="{{ url_for('sample', name='demo_已入库.csv') }}">已入库.csv</a></li>
+  <li><a href="{{ url_for('sample', name='demo_跨批撞键.csv') }}">跨批撞键.csv</a></li>
+  <li><a href="{{ url_for('sample', name='demo_批内撞键.csv') }}">批内撞键.csv</a></li>
+  <li><a href="{{ url_for('sample', name='demo_缺键值.csv') }}">缺键值.csv</a></li>
+  <li><a href="{{ url_for('sample', name='demo_换键放行.csv') }}">换键放行.csv</a></li>
+</ul>
+{% endblock %}

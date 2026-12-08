@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}行与反例 · {{ station.name }}{% endblock %}
+{% block content %}
+<h1>行与反例 · {{ station.name }}</h1>
+<p class="lead">这里是全站原始行。生效键下的缺值和撞键反例列出批号与行号；可在此改单元格数值，然后到定键工作台复验。</p>
+
+{% if active %}
+<h2>生效键 <code>{{ active.columns|join(' + ') }}</code> 的反例</h2>
+{% if problems %}
+<table>
+  <thead><tr><th>类型</th><th>位置</th><th>键值 / 缺失列</th></tr></thead>
+  <tbody>
+  {% for problem in problems %}
+    <tr>
+      <td>{% if problem.kind == 'missing' %}缺值{% else %}{{ '批内撞键' if problem.scope == 'batch' else '跨批撞键' }}{% endif %}</td>
+      <td>{% for r in problem.rows %}批 <code>{{ r.batch_id }}</code> 第 {{ r.line_no }} 行{% if not loop.last %}；{% endif %}{% endfor %}</td>
+      <td>{% if problem.kind == 'missing' %}缺 {{ problem.columns|join('、') }}{% else %}<code>{{ problem.key|join(' | ') }}</code>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">当前无缺值或撞键。</p>
+{% endif %}
+{% else %}
+<p class="warn">尚未定键。</p>
+{% endif %}
+
+<h2>全部行</h2>
+<table class="rows">
+  <thead>
+    <tr><th>批</th><th>行号</th><th>状态</th>{% for column in station.headers %}<th>{{ column }}</th>{% endfor %}<th>改单元格</th></tr>
+  </thead>
+  <tbody>
+  {% for record in records %}
+    <tr>
+      <td><code>{{ record.batch_id }}</code></td>
+      <td>{{ record.line_no }}</td>
+      <td><span class="badge {{ record.status }}">{{ '在库' if record.status == 'released' else '待核' }}</span></td>
+      {% for column in station.headers %}
+        <td>{% if record.data.get(column) is none %}<span class="missing">（空）</span>{% else %}{{ record.data.get(column) }}{% endif %}</td>
+      {% endfor %}
+      <td>
+        <form method="post" action="{{ url_for('edit_row', station_id=station.id, row_id=record.id) }}" class="inline edit">
+          <select name="column">{% for column in station.headers %}<option>{{ column }}</option>{% endfor %}</select>
+          <input name="value" placeholder="新值" size="6">
+          <button type="submit" class="small ghost">改</button>
+        </form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="muted">改值只动数据，不动生效键与供数范围；改动后应到定键工作台复验，失败则沿用原键和供数范围。</p>
+{% endblock %}

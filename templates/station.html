@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}{{ station.name }}{% endblock %}
+{% block content %}
+<h1>{{ station.name }}</h1>
+<p class="muted">表头：{{ station.headers|join('、') }}</p>
+
+<div class="stats">
+  <div class="card">
+    <h3>生效键</h3>
+    {% if active %}<code>{{ active.columns|join(' + ') }}</code>
+      <p class="muted">自 {{ active.activated_at }}</p>
+    {% else %}<em>未定（所有批次待核）</em>{% endif %}
+    <p><a class="button" href="{{ url_for('key_lab', station_id=station.id) }}">打开定键工作台</a></p>
+  </div>
+  <div class="card">
+    <h3>候选键</h3>
+    {% if proposed %}<code>{{ proposed.columns|join(' + ') }}</code>
+      <p class="muted">待验数切换；此期间仍按原键查询与收批。</p>
+    {% else %}<p class="muted">无</p>{% endif %}
+  </div>
+  <div class="card">
+    <h3>快捷</h3>
+    <p><a href="{{ url_for('query', station_id=station.id) }}">按键查询原行</a></p>
+    <p><a href="{{ url_for('rows', station_id=station.id) }}">查看全部行与反例</a></p>
+  </div>
+</div>
+
+<h2>导入批次</h2>
+<form class="card form" method="post" enctype="multipart/form-data"
+      action="{{ url_for('import_batch', station_id=station.id) }}">
+  <label>CSV 文件 <input type="file" name="file" accept=".csv,text/csv" required></label>
+  <label>批号（留空自动生成） <input name="batch_id" placeholder="例：2026-03-08-复测"></label>
+  <p class="muted">首行表头须与站点表头一致；缺失列按空值处理。</p>
+  <button type="submit">导入并判定</button>
+</form>
+
+<h2>批次</h2>
+<table>
+  <thead><tr><th>批号</th><th>文件</th><th>行数</th><th>状态</th><th>判定说明</th><th>收批时间</th></tr></thead>
+  <tbody>
+  {% for batch in batches %}
+    <tr>
+      <td><code>{{ batch.id }}</code></td>
+      <td>{{ batch.filename }}</td>
+      <td>{{ batch.row_count }}</td>
+      <td><span class="badge {{ batch.status }}">{{ '已入仓' if batch.status == 'released' else '待核' }}</span></td>
+      <td class="small">{{ batch.note or '—' }}</td>
+      <td class="small">{{ batch.received_at }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="6" class="muted">尚无批次</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<h2>键组历史</h2>
+<table>
+  <thead><tr><th>#</th><th>列</th><th>状态</th><th>说明</th><th>提出</th><th>生效</th><th>退役</th></tr></thead>
+  <tbody>
+  {% for ks in keysets %}
+    <tr>
+      <td>{{ ks.id }}</td>
+      <td><code>{{ ks.columns|join(' + ') }}</code></td>
+      <td>{{ {'active': '生效', 'proposed': '候选', 'retired': '已退役'}[ks.status] }}</td>
+      <td class="small">{{ ks.note or '—' }}</td>
+      <td class="small">{{ ks.created_at }}</td>
+      <td class="small">{{ ks.activated_at or '—' }}</td>
+      <td class="small">{{ ks.retired_at or '—' }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="7" class="muted">尚未定键</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<h2>近期事件</h2>
+<ul class="events">
+{% for event in events %}
+  <li><span class="small muted">{{ event.created_at }}</span> <b>{{ event.kind }}</b> {{ event.message }}</li>
+{% else %}
+  <li class="muted">无</li>
+{% endfor %}
+</ul>
+{% endblock %}

@@ -1,0 +1,22 @@
+services:
+  roadkey:
+    build: .
+    image: roadkey:local
+    ports:
+      - "5000:5000"
+    environment:
+      DATABASE: /data/roadkey.sqlite3
+      SECRET_KEY: change-me-in-production
+      SEED_DEMO: "1"
+    volumes:
+      - roadkey-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/')"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  roadkey-data:

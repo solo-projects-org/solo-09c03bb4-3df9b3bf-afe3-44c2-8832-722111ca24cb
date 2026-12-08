@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}按键查询 · {{ station.name }}{% endblock %}
+{% block content %}
+<h1>按键查询 · {{ station.name }}</h1>
+<p class="lead">可选用生效键或任一已退役键查询原行；待核行默认不进入供数范围，可勾选一并查看。</p>
+
+<form class="card form" method="post" action="{{ url_for('query', station_id=station.id) }}">
+  <label>键组
+    <select name="keyset_id">
+      {% for ks in keysets %}
+        <option value="{{ ks.id }}" {% if selected and ks.id == selected.id %}selected{% endif %}>
+          #{{ ks.id }} {{ {'active': '生效', 'proposed': '候选', 'retired': '已退役'}[ks.status] }} · {{ ks.columns|join(' + ') }}
+        </option>
+      {% endfor %}
+    </select>
+  </label>
+  {% if selected %}
+    {% for column in selected.columns %}
+      <label>{{ column }} <input name="k_{{ column }}" value="{{ values.get(column, '') }}" required></label>
+    {% endfor %}
+  {% endif %}
+  <label class="check">
+    <input type="checkbox" name="include_pending" value="1" {% if include_pending %}checked{% endif %}>
+    查询范围包含待核行
+  </label>
+  <button type="submit">查询</button>
+</form>
+<p class="muted">切换键组后请输入该键组要求的全部列值，再点“查询”。</p>
+
+{% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+
+{% if matches is not none %}
+  <h2>结果（{{ matches|length }} 行）</h2>
+  {% if matches %}
+  <table>
+    <thead><tr><th>批</th><th>行号</th>{% for column in selected.columns %}<th>{{ column }}</th>{% endfor %}<th>状态</th></tr></thead>
+    <tbody>
+    {% for record in matches %}
+      <tr>
+        <td><code>{{ record.batch_id }}</code></td>
+        <td>{{ record.line_no }}</td>
+        {% for column in selected.columns %}<td>{{ record.data.get(column) or '（空）' }}</td>{% endfor %}
+        <td><span class="badge {{ record.status }}">{{ '在库' if record.status == 'released' else '待核' }}</span></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="muted">没有匹配的原行。</p>
+  {% endif %}
+{% endif %}
+
+{% if selected and selected.status == 'retired' %}
+<p class="muted">该键已退役但保留可查；新批按新的生效键收批。</p>
+{% endif %}
+{% endblock %}

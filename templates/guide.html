@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}样例导览{% endblock %}
+{% block content %}
+<h1>样例导览</h1>
+<p class="lead">应用启动时已生成“示例站·道路验收”。按下列顺序操作即可看到全部规则的实际表现。</p>
+{% if not demo %}
+<p class="warn">当前数据库没有示例站（可能关闭了 SEED_DEMO 或已有数据），下面只说明规则，不提供跳转。</p>
+{% endif %}
+
+<section class="card">
+  <h2>1. 批内撞键</h2>
+  <p>批 <code>DEMO-Y</code>（<a href="{{ url_for('sample', name='demo_批内撞键.csv') }}">demo_批内撞键.csv</a>）
+     两行的“路线名称 + 起点桩号 + 验收日期”完全相同，但终点桩号不同。旧键下批内撞键，整批待核。</p>
+  {% if demo %}<p><a class="button" href="{{ url_for('station', station_id=demo.id) }}">到示例站查看判定说明</a></p>{% endif %}
+</section>
+
+<section class="card">
+  <h2>2. 跨批撞键</h2>
+  <p>批 <code>DEMO-X</code>（<a href="{{ url_for('sample', name='demo_跨批撞键.csv') }}">demo_跨批撞键.csv</a>）
+     第 2 行与在库批 <code>DEMO-A</code> 第 2 行旧键相同，形成跨批撞键；页面同时列出两批批号与行号。</p>
+  <p>批 <code>DEMO-Z</code>（<a href="{{ url_for('sample', name='demo_缺键值.csv') }}">demo_缺键值.csv</a>）
+     缺“验收日期”，属缺键值待核。</p>
+</section>
+
+<section class="card">
+  <h2>3. 改键后的新批放行</h2>
+  <p>批 <a href="{{ url_for('sample', name='demo_换键放行.csv') }}">demo_换键放行.csv</a>
+     与 <code>DEMO-A</code> 第 2 行旧键（路线名称+起点桩号+验收日期）完全相同，但终点桩号不同。
+     在旧键下导入会撞键待核；按下一节切换到新键后再导入同一文件，会整批放行。</p>
+</section>
+
+<section class="card">
+  <h2>4. 最小键搜索与改键切换</h2>
+  <p>{% if demo %}在<a href="{{ url_for('key_lab', station_id=demo.id) }}">定键工作台</a>：{% else %}在定键工作台：{% endif %}
+     先看“最小键搜索结果”，其中有
+     <code>路线名称 + 起点桩号 + 终点桩号</code> 与
+     <code>起点桩号 + 终点桩号 + 施工单位</code>。
+     先勾选旧的 <code>路线名称 + 起点桩号 + 验收日期</code>“验这组”，会看到缺值与撞键反例；
+     再勾选第一组新键“验这组”，全部行都有值且全表唯一，登记为候选键后点“验数并切换”：
+     届时在库行与待核行一起验过，通过即切换查询并放行全部待核批。</p>
+  <p>切换后，旧键进入“已退役”，仍可在{% if demo %}<a href="{{ url_for('query', station_id=demo.id) }}">按键查询</a>{% else %}按键查询{% endif %}
+     中按旧键查到原行；此后新导入的批按新键判定。</p>
+</section>
+
+<section class="card">
+  <h2>5. 数据变化与复验</h2>
+  <p>{% if demo %}在<a href="{{ url_for('rows', station_id=demo.id) }}">行与反例</a>页{% else %}在行与反例页{% endif %}可改某行某列的值。
+     改动不自动改键；到工作台点“复验在库+待核”。若复验失败，生效键与供数范围原样保留，
+     页面会列出失败反例的批号、行号。</p>
+</section>
+
+<section class="card">
+  <h2>6. 用样例文件自测</h2>
+  <p>在示例站首页选择对应 CSV 导入，批号留空即可。表头与站点一致才会被接收；
+     脏数据同样会给出批号、行号级反例。</p>
+</section>
+{% endblock %}

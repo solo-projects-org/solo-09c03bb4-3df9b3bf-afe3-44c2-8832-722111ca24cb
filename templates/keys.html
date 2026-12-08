@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block title %}定键工作台 · {{ station.name }}{% endblock %}
+{% block content %}
+<h1>定键工作台 · {{ station.name }}</h1>
+<p class="lead">键规则：<b>列内全有值</b>；<b>组合值在整站全表唯一</b>；<b>去掉任一列即无法唯一</b>（最小键）。最多勾选 8 列。</p>
+
+<div class="stats">
+  <div class="card">
+    <h3>生效键</h3>
+    {% if active %}<code>{{ active.columns|join(' + ') }}</code>
+    {% else %}<em>未定</em>{% endif %}
+  </div>
+  <div class="card">
+    <h3>候选键</h3>
+    {% if proposed %}
+      <code>{{ proposed.columns|join(' + ') }}</code>
+      <p class="muted">未切换；查询收批仍按原键。</p>
+      <form method="post" action="{{ url_for('activate_key', station_id=station.id) }}" class="inline">
+        <button type="submit">验数并切换</button>
+      </form>
+      <form method="post" action="{{ url_for('cancel_key', station_id=station.id) }}" class="inline">
+        <button type="submit" class="ghost">撤销候选</button>
+      </form>
+    {% else %}<p class="muted">无</p>{% endif %}
+  </div>
+  <div class="card">
+    <h3>复验</h3>
+    <form method="post" action="{{ url_for('revalidate', station_id=station.id) }}" class="inline">
+      <button type="submit">复验在库行</button>
+    </form>
+    <form method="post" action="{{ url_for('revalidate', station_id=station.id) }}" class="inline">
+      <input type="hidden" name="include_pending" value="1">
+      <button type="submit" class="ghost">复验在库+待核</button>
+    </form>
+    <p class="muted">失败则沿用原键和供数范围，不改动数据。</p>
+  </div>
+</div>
+
+<h2>最小键搜索结果</h2>
+<p class="muted">搜索范围：在库行 + 待核行，共 {{ search.row_count }} 行；仅以「所有行都有值」的列为候选，候选 {{ search.complete_columns|length }} 列，最大键宽 8。{% if search.limited %}候选列超过 18，已截取前 18 列以控制组合搜索规模。{% endif %}</p>
+{% if search.results %}
+<table>
+  <thead><tr><th>#</th><th>最小键</th><th>宽度</th><th></th></tr></thead>
+  <tbody>
+  {% for combo in search.results %}
+    <tr>
+      <td>{{ loop.index }}</td>
+      <td><code>{{ combo|join(' + ') }}</code></td>
+      <td>{{ combo|length }}</td>
+      <td>
+        <form method="get" action="{{ url_for('key_lab', station_id=station.id) }}" class="inline">
+          {% for column in combo %}<input type="hidden" name="preview" value="{{ column }}">{% endfor %}
+          <button type="submit" class="ghost small">验这组</button>
+        </form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="warn">没有找到满足条件的最小键（可能某列存在空值，或行数太少）。</p>
+{% endif %}
+
+<h2>勾选列验键 / 登记候选</h2>
+<form class="card form" method="get" action="{{ url_for('key_lab', station_id=station.id) }}">
+  <div class="checks">
+  {% for column in search.candidates %}
+    <label class="check">
+      <input type="checkbox" name="preview" value="{{ column }}"
+             {% if preview and column in preview.columns %}checked{% endif %}>
+      {{ column }}{% if column not in search.complete_columns %}<span class="small muted">（有空值）</span>{% endif %}
+    </label>
+  {% endfor %}
+  </div>
+  <p class="muted">勾选后点「验这组」查看缺值/撞键反例；验数通过后再登记为候选键。</p>
+  <button type="submit">验这组</button>
+</form>
+
+{% if preview %}
+<section class="card">
+  <h3>所选键验数：<code>{{ preview.columns|join(' + ') }}</code>
+    {% if preview.ok %}<span class="badge released">可作键</span>{% else %}<span class="badge pending">不可作键</span>{% endif %}
+  </h3>
+  {% if preview.ok %}
+    <p>全部行都有值，且组合值在全表唯一。</p>
+  {% else %}
+    <p>反例（含批号和行号）：</p>
+    <table>
+      <thead><tr><th>类型</th><th>位置</th><th>键值 / 缺失列</th></tr></thead>
+      <tbody>
+      {% for problem in preview.problems %}
+        <tr>
+          <td>{% if problem.kind == 'missing' %}缺值{% else %}{{ '批内撞键' if problem.scope == 'batch' else '跨批撞键' }}{% endif %}</td>
+          <td>{% for r in problem.rows %}批 <code>{{ r.batch_id }}</code> 第 {{ r.line_no }} 行{% if not loop.last %}；{% endif %}{% endfor %}</td>
+          <td>{% if problem.kind == 'missing' %}缺 {{ problem.columns|join('、') }}{% else %}<code>{{ problem.key|join(' | ') }}</code>{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+  <form method="post" action="{{ url_for('propose_key', station_id=station.id) }}">
+    {% for column in preview.columns %}<input type="hidden" name="column" value="{{ column }}">{% endfor %}
+    <label class="small">说明 <input name="note" placeholder="例：试点站第二版键"></label>
+    <button type="submit">登记为候选键</button>
+  </form>
+</section>
+{% endif %}
+
+<h2>改键放行流程</h2>
+<ol class="steps">
+  <li><b>登记候选</b>：从搜索结果或勾选中确定列，只登记不改查询。</li>
+  <li><b>验数</b>：把届时在库行和待核行合在一起，按候选键验全表唯一与全列有值。</li>
+  <li><b>切换</b>：验数通过才切换为生效键，同时放行所有待核批；失败则原键、供数范围一律不动。</li>
+  <li><b>旧键可查</b>：退役键保留在键组历史中，仍可用于查询原行；新批按新键收批。</li>
+</ol>
+<p class="muted">已有候选键时再次登记会覆盖旧候选（旧候选从未生效，不影响查询）。</p>
+
+<h2>键组历史</h2>
+<table>
+  <thead><tr><th>#</th><th>列</th><th>状态</th><th>提出 / 生效 / 退役</th></tr></thead>
+  <tbody>
+  {% for ks in keysets %}
+    <tr>
+      <td>{{ ks.id }}</td>
+      <td><code>{{ ks.columns|join(' + ') }}</code></td>
+      <td>{{ {'active': '生效', 'proposed': '候选', 'retired': '已退役'}[ks.status] }}</td>
+      <td class="small">{{ ks.created_at }} / {{ ks.activated_at or '—' }} / {{ ks.retired_at or '—' }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="4" class="muted">尚未定键</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}
