@@ -30,7 +30,8 @@
       action="{{ url_for('import_batch', station_id=station.id) }}">
   <label>CSV 文件 <input type="file" name="file" accept=".csv,text/csv" required></label>
   <label>批号（留空自动生成） <input name="batch_id" placeholder="例：2026-03-08-复测"></label>
-  <p class="muted">首行表头须与站点表头一致；缺失列按空值处理。</p>
+  <p class="muted">首行表头须与站点表头一致；缺失列按空值处理。收批按<b>当前生效键</b>整批判定，
+     查重计入此前已提交的在库与待核明细；同一批号只收先提交的一份。</p>
   <button type="submit">导入并判定</button>
 </form>
 
@@ -40,7 +41,8 @@
   <tbody>
   {% for batch in batches %}
     <tr>
-      <td><code>{{ batch.id }}</code></td>
+      <td><code>{{ batch.id }}</code>
+          {% if batch.conflict_problems %}<a class="conflict-link" href="#conflict-details">冲突 {{ batch.conflict_problems|length }} 项 ↓</a>{% endif %}</td>
       <td>{{ batch.filename }}</td>
       <td>{{ batch.row_count }}</td>
       <td><span class="badge {{ batch.status }}">{{ '已入仓' if batch.status == 'released' else '待核' }}</span></td>
@@ -52,6 +54,46 @@
   {% endfor %}
   </tbody>
 </table>
+
+<h2 id="conflict-details">收批冲突明细（冲突批号 + 行号）</h2>
+{% set conflict_batches = batches | selectattr('conflict_problems') | list %}
+{% if conflict_batches %}
+<p class="muted">下表是各批<b>收批当时</b>的缺键值 / 撞键记录：命中的新批按规则整批留待核；
+   “冲突位置”同时标出本批行与撞键对方的批号、行号（含此前已提交的在库批和待核批）。
+   若之后换键验数通过，待核批会随切换一并放行，当前状态以批次表与下方徽章为准。</p>
+<table class="conflict-table">
+  <thead><tr><th>收批批号</th><th>批次状态</th><th>判定类型</th><th>键值 / 缺失列</th><th>冲突位置（批号 · 行号）</th></tr></thead>
+  <tbody>
+  {% for batch in conflict_batches %}
+    {% for problem in batch.conflict_problems %}
+      <tr class="conflict-row">
+        <td><code class="conflict-batch">{{ batch.id }}</code></td>
+        <td><span class="badge {{ batch.status }}">{{ '已入仓' if batch.status == 'released' else '待核' }}</span></td>
+        <td>
+          {% if problem.kind == 'missing' %}<span class="conflict-kind">缺键值</span>
+          {% elif problem.scope == 'batch' %}<span class="conflict-kind">批内撞键</span>
+          {% else %}<span class="conflict-kind">跨批撞键</span>{% endif %}
+        </td>
+        <td>{% if problem.kind == 'missing' %}缺 {{ problem.columns|join('、') }}
+            {% else %}<code>{{ problem.key|join(' | ') }}</code>{% endif %}</td>
+        <td class="conflict-locs">
+          {% for loc in problem.rows %}
+            <span class="conflict-loc{% if loc.batch_id != batch.id %} conflict-other{% else %} conflict-self{% endif %}">
+              批 <code>{{ loc.batch_id }}</code> 第 <b>{{ loc.line_no }}</b> 行
+              {% if batch_status.get(loc.batch_id) %}
+                <span class="badge {{ batch_status[loc.batch_id] }}">{{ '在库' if batch_status[loc.batch_id] == 'released' else '待核' }}</span>
+              {% endif %}
+            </span>{% if not loop.last %}<span class="loc-sep">；</span>{% endif %}
+          {% endfor %}
+        </td>
+      </tr>
+    {% endfor %}
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">所有批次收批时均无缺键值或撞键。</p>
+{% endif %}
 
 <h2>键组历史</h2>
 <table>

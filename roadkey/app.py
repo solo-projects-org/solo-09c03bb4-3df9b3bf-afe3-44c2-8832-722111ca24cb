@@ -63,12 +63,14 @@ def create_app(test_config=None):
         station = station_or_404(station_id)
         if station is None:
             return "站点不存在", 404
+        batches = db.list_batches(station_id)
         return render_template(
             "station.html",
             station=station,
             active=db.active_keyset(station_id),
             proposed=db.proposed_keyset(station_id),
-            batches=db.list_batches(station_id),
+            batches=batches,
+            batch_status={b["id"]: b["status"] for b in batches},
             keysets=db.list_keysets(station_id),
             events=db.list_events(station_id, limit=12),
         )

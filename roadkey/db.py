@@ -3,7 +3,9 @@
 import json
 import os
 import sqlite3
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from flask import current_app, g
@@ -11,6 +13,18 @@ from flask import current_app, g
 from . import keys
 
 MAX_KEY_COLUMNS = 8
+
+# How long a writer waits for another connection's lock before giving up.
+# Concurrent receipts/key switches serialize on ``BEGIN IMMEDIATE``; this
+# pragma makes the loser wait for the winner's short transaction instead of
+# failing immediately with "database is locked".
+BUSY_TIMEOUT_MS = 10_000
+
+# Process-wide serialization for write transactions in the threaded dev
+# server / single-instance deployment.  ``BEGIN IMMEDIATE`` additionally
+# serializes across processes (e.g. multiple gunicorn workers or containers
+# sharing the volume).
+_write_lock = threading.Lock()
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -28,6 +42,7 @@ CREATE TABLE IF NOT EXISTS batches (
     filename TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK (status IN ('released', 'pending')),
+    conflicts TEXT NOT NULL DEFAULT '[]',
     received_at TEXT NOT NULL
 );
 
@@ -75,9 +90,10 @@ def get_db():
         path = current_app.config["DATABASE"]
         directory = os.path.dirname(os.path.abspath(path))
         os.makedirs(directory, exist_ok=True)
-        g.db = sqlite3.connect(path)
+        g.db = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000.0)
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
+        g.db.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
     return g.db
 
 
@@ -87,13 +103,71 @@ def close_db(_exception=None):
         db.close()
 
 
+def _ensure_column(db, table, column, column_ddl):
+    """Add a column to a database created by an older schema version."""
+    existing = {row["name"] for row in db.execute("PRAGMA table_info(%s)" % table)}
+    if column not in existing:
+        db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, column_ddl))
+
+
+@contextmanager
+def immediate_write(db):
+    """Serialize a read-check-write receipt transaction atomically.
+
+    Acquires the process write lock and takes SQLite's RESERVED lock with
+    ``BEGIN IMMEDIATE`` before any gate read, so the dedup decision and the
+    batch/rows/event inserts form one atomic unit.  Commits on success and
+    rolls back *everything* (batch, detail rows and the receipt event) on any
+    error; the batch id can then be uploaded again.
+    """
+    _write_lock.acquire()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    finally:
+        _write_lock.release()
+
+
 def init_db(seed=True):
     db = get_db()
     db.executescript(SCHEMA)
+    _ensure_column(db, "batches", "conflicts", "TEXT NOT NULL DEFAULT '[]'")
     db.commit()
     if seed and db.execute("SELECT COUNT(*) FROM stations").fetchone()[0] == 0:
         seed_demo(db)
         db.commit()
+    _backfill_pending_conflicts(db)
+    db.commit()
+
+
+def _backfill_pending_conflicts(db):
+    """Fill structured conflict JSON for pending rows from older databases.
+
+    Batches created before the ``conflicts`` column existed only carried the
+    human-readable note.  Pending batches were gated under the station's
+    current active key (a successful key switch releases every pending batch,
+    so any still-pending batch still matches the active key), so recomputing
+    reproduces their receipt counterexamples.
+    """
+    for station in db.execute("SELECT id FROM stations").fetchall():
+        station_id = station["id"]
+        pending = db.execute(
+            "SELECT id FROM batches WHERE station_id = ? AND status = 'pending' "
+            "AND COALESCE(conflicts, '[]') = '[]'",
+            (station_id,),
+        ).fetchall()
+        for batch in pending:
+            problems, _reasons, _columns = gate_batch_problems(
+                db, station_id, batch["id"])
+            db.execute(
+                "UPDATE batches SET conflicts = ? WHERE id = ?",
+                (json.dumps(problems, ensure_ascii=False), batch["id"]),
+            )
 
 
 def log(db, station_id, kind, message, detail=None):
@@ -292,13 +366,18 @@ def describe_problems(problems):
     return reasons
 
 
-def gate_batch_reasons(db, station_id, batch_id, columns=None):
-    """Recompute the gate reasons for an existing batch (used by the demo)."""
+def gate_batch_problems(db, station_id, batch_id, columns=None):
+    """Recompute the gate problems for an existing batch (used by the demo).
+
+    Returns ``(problems, reasons, columns)``.  The comparison set is every
+    other stored row, i.e. previously committed in-stock *and* pending detail
+    rows.
+    """
     if columns is None:
         active = active_keyset(station_id)
         columns = active["columns"] if active else []
     if not columns:
-        return ["尚无生效键，整批待核"]
+        return [], ["尚无生效键，整批待核"], columns
     batch_rows = [
         (r["line_no"], json.loads(r["data"]))
         for r in db.execute(
@@ -309,52 +388,100 @@ def gate_batch_reasons(db, station_id, batch_id, columns=None):
         record for record in collect_rows(station_id)
         if record["batch_id"] != batch_id
     ]
-    return describe_problems(
-        _gate_problems(batch_id, batch_rows, existing, columns))
+    problems = _gate_problems(batch_id, batch_rows, existing, columns)
+    return problems, describe_problems(problems), columns
+
+
+def gate_batch_reasons(db, station_id, batch_id, columns=None):
+    _problems, reasons, _columns = gate_batch_problems(db, station_id, batch_id, columns)
+    return reasons
+
+
+def _duplicate_batch_error(batch_id, exc):
+    """Translate a race-loser constraint failure into the friendly rule error."""
+    message = str(exc)
+    if "UNIQUE constraint failed: batches.id" in message or "batches.id" in message:
+        return ValueError("批号已存在：" + batch_id)
+    return ValueError(
+        "收批写入失败，本次批次、明细与收批记录已一并撤回：%s；"
+        "请处理后用原批号 %s 重新上传。" % (message, batch_id))
 
 
 def import_batch(station_id, filename, batch_id, cells, note=""):
-    """Store one CSV batch and gate it as a whole under the active key."""
+    """Store one CSV batch and gate it as a whole under the active key.
+
+    The existence check, effective-key read, dedup against every committed
+    in-stock/pending row and all inserts happen inside one
+    ``BEGIN IMMEDIATE`` transaction (see :func:`immediate_write`).  Two
+    concurrent receipts therefore linearize: the first committer's rows are
+    counted by the second's dedup, and a duplicate batch id is rejected with
+    "批号已存在" instead of leaking an IntegrityError.  Any failure rolls the
+    batch, its rows and the receipt event back together, leaving the batch id
+    free for re-upload.
+    """
     db = get_db()
     station = get_station(station_id)
     if station is None:
         raise ValueError("站点不存在")
     batch_id = (batch_id or "").strip() or "B-" + uuid.uuid4().hex[:10]
-    if db.execute("SELECT 1 FROM batches WHERE id = ?", (batch_id,)).fetchone():
-        raise ValueError("批号已存在：" + batch_id)
     if not cells:
         raise ValueError("CSV 没有数据行")
 
     normalized = [keys.normalize_row(station["headers"], raw) for raw in cells]
-    active = active_keyset(station_id)
-    if active is None:
-        problems = []
-        reasons = ["尚无生效键，整批待核"]
-    else:
-        batch_rows = [(2 + i, row) for i, row in enumerate(normalized)]
-        # Compare with every existing row (in-stock and pending): a duplicate
-        # of a pending row must not be released while its twin is on hold.
-        existing = collect_rows(station_id)
-        problems = _gate_problems(batch_id, batch_rows, existing, active["columns"])
-        reasons = describe_problems(problems)
-    status = "pending" if reasons else "released"
 
-    db.execute(
-        "INSERT INTO batches (id, station_id, filename, note, status, received_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (batch_id, station_id, filename, "；".join(reasons), status, now()),
-    )
-    for index, row in enumerate(normalized):
-        db.execute(
-            "INSERT INTO rows (batch_id, line_no, data) VALUES (?, ?, ?)",
-            (batch_id, 2 + index, json.dumps(row, ensure_ascii=False)),
-        )
-    log(db, station_id, "import",
-        "导入批 %s（%s），%s" % (batch_id, filename,
-                                "已入仓" if status == "released" else "整批待核"),
-        {"batch_id": batch_id, "status": status, "reasons": reasons,
-         "problems": problems})
-    db.commit()
+    try:
+        with immediate_write(db) as tx:
+            # Serialized inside the write lock: a concurrent receipt with the
+            # same explicit batch id has either committed (visible here) or
+            # has not started its transaction yet.
+            if tx.execute(
+                "SELECT 1 FROM batches WHERE id = ?", (batch_id,)
+            ).fetchone() is not None:
+                raise ValueError("批号已存在：" + batch_id)
+
+            # Read the *currently effective* key only after taking the write
+            # lock.  If a key switch committed first, this receipt is judged
+            # under the new key rather than the one that was active when the
+            # upload was parsed.
+            active = active_keyset(station_id)
+            if active is None:
+                problems = []
+                reasons = ["尚无生效键，整批待核"]
+            else:
+                batch_rows = [(2 + i, row) for i, row in enumerate(normalized)]
+                # Every previously committed row counts: in-stock and pending
+                # alike (a pending twin must keep the new batch on hold too).
+                existing = collect_rows(station_id)
+                problems = _gate_problems(
+                    batch_id, batch_rows, existing, active["columns"])
+                reasons = describe_problems(problems)
+            status = "pending" if reasons else "released"
+
+            tx.execute(
+                "INSERT INTO batches (id, station_id, filename, note, status, "
+                "conflicts, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (batch_id, station_id, filename, "；".join(reasons), status,
+                 json.dumps(problems, ensure_ascii=False), now()),
+            )
+            for index, row in enumerate(normalized):
+                tx.execute(
+                    "INSERT INTO rows (batch_id, line_no, data) VALUES (?, ?, ?)",
+                    (batch_id, 2 + index, json.dumps(row, ensure_ascii=False)),
+                )
+            log(tx, station_id, "import",
+                "导入批 %s（%s），%s" % (batch_id, filename,
+                                        "已入仓" if status == "released" else "整批待核"),
+                {"batch_id": batch_id, "status": status, "reasons": reasons,
+                 "problems": problems})
+    except sqlite3.IntegrityError as exc:
+        # Defence in depth for cross-process races that the pre-check could
+        # not win; the transaction context already rolled everything back.
+        raise _duplicate_batch_error(batch_id, exc) from exc
+    except sqlite3.Error as exc:
+        raise ValueError(
+            "收批写入失败，本次批次、明细与收批记录已一并撤回：%s；"
+            "请处理后用原批号 %s 重新上传。" % (exc, batch_id)) from exc
+
     return {"batch_id": batch_id, "status": status, "reasons": reasons,
             "problems": problems, "rows": len(normalized)}
 
@@ -370,6 +497,10 @@ def list_batches(station_id):
         batch["row_count"] = db.execute(
             "SELECT COUNT(*) FROM rows WHERE batch_id = ?", (batch["id"],)
         ).fetchone()[0]
+        try:
+            batch["conflict_problems"] = json.loads(batch.get("conflicts") or "[]")
+        except (ValueError, TypeError):
+            batch["conflict_problems"] = []
         batches.append(batch)
     return batches
 
@@ -429,19 +560,22 @@ def propose_key(station_id, columns, note=""):
         raise ValueError("最多选择 %d 列" % MAX_KEY_COLUMNS)
     if len(columns) != len(set(columns)):
         raise ValueError("所选列不能重复")
-    old = proposed_keyset(station_id)
-    if old is not None:
-        db.execute("DELETE FROM keysets WHERE id = ?", (old["id"],))
-    cur = db.execute(
-        "INSERT INTO keysets (station_id, columns, status, note, created_at) "
-        "VALUES (?, ?, 'proposed', ?, ?)",
-        (station_id, json.dumps(columns, ensure_ascii=False), note, now()),
-    )
-    log(db, station_id, "propose",
-        "提出候选键：" + "、".join(columns),
-        {"keyset_id": cur.lastrowid, "columns": columns})
-    db.commit()
-    return cur.lastrowid
+    try:
+        with immediate_write(db):
+            old = proposed_keyset(station_id)
+            if old is not None:
+                db.execute("DELETE FROM keysets WHERE id = ?", (old["id"],))
+            cur = db.execute(
+                "INSERT INTO keysets (station_id, columns, status, note, created_at) "
+                "VALUES (?, ?, 'proposed', ?, ?)",
+                (station_id, json.dumps(columns, ensure_ascii=False), note, now()),
+            )
+            log(db, station_id, "propose",
+                "提出候选键：" + "、".join(columns),
+                {"keyset_id": cur.lastrowid, "columns": columns})
+            return cur.lastrowid
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("候选键登记冲突（可能已有候选键）：%s" % exc) from exc
 
 
 def cancel_proposal(station_id):
@@ -460,52 +594,61 @@ def cancel_proposal(station_id):
 def activate_proposal(station_id):
     """Validate the proposal over in-stock + pending rows, then switch.
 
-    The whole validation and switch is one transaction: on any failure the
-    old key and the released supply scope stay exactly as they were.
+    The whole validation and switch is one serialized transaction: on any
+    failure the old key and the released supply scope stay exactly as they
+    were.  Taking ``BEGIN IMMEDIATE`` (and the process write lock shared with
+    receipt) also makes a key switch linearize against concurrent uploads:
+    an upload that commits first is included in the validation; a switch
+    that commits first is the key the next receipt reads.
     """
     db = get_db()
-    proposed = proposed_keyset(station_id)
-    if proposed is None:
-        raise ValueError("没有待切换的候选键")
-    columns = proposed["columns"]
-    all_records = collect_rows(station_id)
-    problems = _problems(all_records, columns)
-    if problems:
-        detail = {"keyset_id": proposed["id"], "columns": columns,
-                  "problems": problems}
-        log(db, station_id, "activate_failed",
-            "候选键验数未通过，沿用原键与供数范围：" + "、".join(columns), detail)
-        db.commit()
-        return {"ok": False, "columns": columns, "problems": problems,
-                "pending_released": 0}
+    try:
+        with immediate_write(db):
+            proposed = proposed_keyset(station_id)
+            if proposed is None:
+                raise ValueError("没有待切换的候选键")
+            columns = proposed["columns"]
+            all_records = collect_rows(station_id)
+            problems = _problems(all_records, columns)
+            if problems:
+                detail = {"keyset_id": proposed["id"], "columns": columns,
+                          "problems": problems}
+                log(db, station_id, "activate_failed",
+                    "候选键验数未通过，沿用原键与供数范围：" + "、".join(columns), detail)
+                return {"ok": False, "columns": columns, "problems": problems,
+                        "pending_released": 0}
 
-    active = active_keyset(station_id)
-    pending_batches = [b for b in list_batches(station_id) if b["status"] == "pending"]
-    if active is not None:
-        db.execute(
-            "UPDATE keysets SET status = 'retired', retired_at = ? WHERE id = ?",
-            (now(), active["id"]),
-        )
-    db.execute(
-        "UPDATE keysets SET status = 'active', activated_at = ? WHERE id = ?",
-        (now(), proposed["id"]),
-    )
-    for batch in pending_batches:
-        db.execute("UPDATE batches SET status = 'released' WHERE id = ?", (batch["id"],))
-    detail = {
-        "keyset_id": proposed["id"],
-        "columns": columns,
-        "old_keyset_id": active["id"] if active else None,
-        "old_columns": active["columns"] if active else [],
-        "released_batches": [b["id"] for b in pending_batches],
-    }
-    log(db, station_id, "activate",
-        "切换生效键为 %s，放行 %d 个待核批" % (
-            "、".join(columns), len(pending_batches)), detail)
-    db.commit()
-    return {"ok": True, "columns": columns, "problems": [],
-            "pending_released": len(pending_batches),
-            "old_columns": active["columns"] if active else []}
+            active = active_keyset(station_id)
+            pending_batches = [b for b in list_batches(station_id)
+                               if b["status"] == "pending"]
+            if active is not None:
+                db.execute(
+                    "UPDATE keysets SET status = 'retired', retired_at = ? WHERE id = ?",
+                    (now(), active["id"]),
+                )
+            db.execute(
+                "UPDATE keysets SET status = 'active', activated_at = ? WHERE id = ?",
+                (now(), proposed["id"]),
+            )
+            for batch in pending_batches:
+                db.execute("UPDATE batches SET status = 'released' WHERE id = ?",
+                           (batch["id"],))
+            detail = {
+                "keyset_id": proposed["id"],
+                "columns": columns,
+                "old_keyset_id": active["id"] if active else None,
+                "old_columns": active["columns"] if active else [],
+                "released_batches": [b["id"] for b in pending_batches],
+            }
+            log(db, station_id, "activate",
+                "切换生效键为 %s，放行 %d 个待核批" % (
+                    "、".join(columns), len(pending_batches)), detail)
+            return {"ok": True, "columns": columns, "problems": [],
+                    "pending_released": len(pending_batches),
+                    "old_columns": active["columns"] if active else []}
+    except sqlite3.IntegrityError as exc:
+        # Concurrent activation/proposal races on the partial unique indexes.
+        raise ValueError("候选键切换冲突（可能已被另一请求切换）：%s" % exc) from exc
 
 
 def revalidate(station_id, include_pending=False):
@@ -675,12 +818,13 @@ def seed_demo(db):
                 (batch_id, 2 + index, json.dumps(row, ensure_ascii=False)),
             )
     # Gate each pending demo batch through the same import rules so the
-    # counterexample notes on the page match real behaviour.
+    # counterexample notes and structured conflict markers on the page match
+    # real behaviour.
     for batch_id, _filename, _marker in order[1:]:
-        reasons = gate_batch_reasons(db, station_id, batch_id)
+        problems, reasons, _columns = gate_batch_problems(db, station_id, batch_id)
         db.execute(
-            "UPDATE batches SET note = ? WHERE id = ?",
-            ("；".join(reasons), batch_id),
+            "UPDATE batches SET note = ?, conflicts = ? WHERE id = ?",
+            ("；".join(reasons), json.dumps(problems, ensure_ascii=False), batch_id),
         )
     log(db, station_id, "seed",
         "示例数据已载入：在库批 DEMO-A，跨批撞键批 DEMO-X，"
